@@ -47,6 +47,13 @@ void tasks_init();
 void tasks_submit(task_body body, void* argument);
 
 /**
+ * Отправить задачу из обычного потока после `tasks_start`.
+ * Если все места заняты, подождать освобождения места.
+ * Клиентский код ответственен за время жизни `argument`.
+ */
+void tasks_submit_wait(task_body body, void* argument);
+
+/**
  * Запустить планировщик.
  *
  * Аллоцирует и запускает рабочие потоки.

@@ -1,17 +1,23 @@
 #include <arpa/inet.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "blocking_handler.h"
+#include "coroed/api/task.h"
+
 static int open_listener(void);
-static void handle_client(int client);
 
 int main(void) {
   int listener = open_listener();
   if (listener < 0) {
     return 1;
   }
+
+  tasks_init();
+  tasks_start();
 
   for (;;) {
     int client = accept(listener, NULL, NULL);
@@ -23,37 +29,11 @@ int main(void) {
       break;
     }
 
-    handle_client(client);
-    close(client);
+    tasks_submit_wait(blocking_client_task, (void*)(intptr_t)client);
   }
 
   close(listener);
   return 1;
-}
-
-static void handle_client(int client) {
-  char request[4096];
-  ssize_t received = recv(client, request, sizeof(request), 0);
-  if (received < 0) {
-    perror("recv error");
-    return;
-  }
-  if (received == 0) {
-    return;
-  }
-
-  const char response[] = "HTTP/1.1 200 OK\r\n"
-                          "Content-Type: text/plain\r\n"
-                          "Content-Length: 6\r\n"
-                          "Connection: close\r\n"
-                          "\r\n"
-                          "Hello\n";
-  ssize_t sent = send(client, response, sizeof(response) - 1, MSG_NOSIGNAL);
-  if (sent < 0) {
-    perror("send error");
-  } else if (sent != sizeof(response) - 1) {
-    fputs("send error: incomplete response\n", stderr);
-  }
 }
 
 static int open_listener(void) {

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 #include <time.h>
 
 #include "coroed/api/task.h"
@@ -118,6 +119,7 @@ static struct task tasks[SCHED_THREADS_LIMIT];  // Список всех зад�
 
 static kthread_id_t kthread_ids[SCHED_WORKERS_COUNT];
 static struct worker workers[SCHED_WORKERS_COUNT];
+static const struct timespec retry_pause = {.tv_nsec = 50 * 1000 * 1000};
 
 /**
  * Установить задачу в пустое состояние.
@@ -196,7 +198,7 @@ struct task* sched_acquire_next();
 void sched_release(struct task* task);
 
 /**
- * Цикл планировщика. Выполняется, пока есть задачи.
+ * Цикл планировщика. Если готовых задач нет, делает паузу перед следующим поиском.
  */
 int sched_loop(void* argument) {
   struct worker* worker = argument;
@@ -205,7 +207,8 @@ int sched_loop(void* argument) {
   for (;;) {
     struct task* task = sched_acquire_next();
     if (task == NULL) {
-      break;
+      thrd_sleep(&retry_pause, NULL);
+      continue;
     }
 
     sched_switch_to(worker, task);
@@ -235,12 +238,12 @@ struct task* sched_acquire_next() {
 
     for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
       struct task* task = &tasks[next_task_index];
+      // Продолжаем обход, даже если эта задача занята другим потоком.
+      next_task_index = (next_task_index + 1) % SCHED_THREADS_LIMIT;
+
       if (!spinlock_try_lock(&task->lock)) {
         continue;
       }
-
-      // Планирование round-robin
-      next_task_index = (next_task_index + 1) % SCHED_THREADS_LIMIT;
 
       if (task->thread != NULL && task->state == UTHREAD_RUNNABLE) {
         spinlock_unlock(&tasks_lock);
@@ -337,6 +340,12 @@ task_t sched_submit(void (*entry)(), void* argument) {
   }
 
   assert(false && "Can't create a task");
+}
+
+void sched_submit_wait(uthread_routine entry, void* argument) {
+  while (sched_try_submit(entry, argument).task == NULL) {
+    thrd_sleep(&retry_pause, NULL);
+  }
 }
 
 void sched_start() {

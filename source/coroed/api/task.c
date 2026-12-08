@@ -10,6 +10,10 @@ void tasks_submit(task_body body, void* argument) {
   sched_submit(body, argument);
 }
 
+void tasks_submit_wait(task_body body, void* argument) {
+  sched_submit_wait(body, argument);
+}
+
 void tasks_start() {
   sched_start();
 }
