@@ -1,5 +1,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,10 +16,11 @@ static int open_listener(void);
 
 int main(int argc, char** argv) {
   task_body handler = blocking_client_task;
+  bool thread_per_request = argc == 2 && strcmp(argv[1], "--thread-per-request") == 0;
   if (argc == 2 && strcmp(argv[1], "--non-blocking") == 0) {
     handler = non_blocking_client_task;
-  } else if (argc != 1) {
-    fprintf(stderr, "Usage: %s [--non-blocking]\n", argv[0]);
+  } else if (argc != 1 && !thread_per_request) {
+    fprintf(stderr, "Usage: %s [--non-blocking | --thread-per-request]\n", argv[0]);
     return 1;
   }
 
@@ -26,8 +29,24 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  tasks_init();
-  tasks_start();
+  pthread_attr_t thread_attr;
+  if (thread_per_request) {
+    int error = pthread_attr_init(&thread_attr);
+    if (error == 0) {
+      error = pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
+      if (error != 0) {
+        pthread_attr_destroy(&thread_attr);
+      }
+    }
+    if (error != 0) {
+      fprintf(stderr, "pthread attributes: %s\n", strerror(error));
+      close(listener);
+      return 1;
+    }
+  } else {
+    tasks_init();
+    tasks_start();
+  }
 
   for (;;) {
     int client = accept(listener, NULL, NULL);
@@ -39,9 +58,22 @@ int main(int argc, char** argv) {
       break;
     }
 
-    tasks_submit_wait(handler, (void*)(intptr_t)client);
+    void* argument = (void*)(intptr_t)client;
+    if (thread_per_request) {
+      pthread_t thread;
+      int error = pthread_create(&thread, &thread_attr, blocking_client_thread, argument);
+      if (error != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(error));
+        close(client);
+      }
+    } else {
+      tasks_submit_wait(handler, argument);
+    }
   }
 
+  if (thread_per_request) {
+    pthread_attr_destroy(&thread_attr);
+  }
   close(listener);
   return 1;
 }

@@ -17,8 +17,17 @@ static ssize_t write_client(struct task* task, int client, const void* buffer, s
   return send(client, buffer, size, MSG_NOSIGNAL);
 }
 
-TASK_DEFINE(blocking_client_task, void, argument) {
+static void handle_client(struct task* task, void* argument) {
   int client = (int)(intptr_t)argument;
-  http_handle_client(__self, client, read_client, write_client);
+  http_handle_client(task, client, read_client, write_client);
   close(client);
+}
+
+TASK_DEFINE(blocking_client_task, void, argument) {
+  handle_client(__self, argument);
+}
+
+void* blocking_client_thread(void* argument) {
+  handle_client(NULL, argument);
+  return NULL;
 }
