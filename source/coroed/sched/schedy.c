@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <threads.h>
 #include <time.h>
 #include <unistd.h>
@@ -129,6 +130,7 @@ static kthread_id_t kthread_ids[SCHED_WORKERS_COUNT];
 static struct worker workers[SCHED_WORKERS_COUNT];
 static const struct timespec retry_pause = {.tv_nsec = 50 * 1000 * 1000};
 static int socket_events;
+static int task_wakeup;
 
 /**
  * Установить задачу в пустое состояние.
@@ -156,6 +158,18 @@ void sched_init() {
   socket_events = epoll_create1(EPOLL_CLOEXEC);
   if (socket_events < 0) {
     perror("epoll_create1 error");
+    abort();
+  }
+
+  task_wakeup = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE);
+  if (task_wakeup < 0) {
+    perror("eventfd error");
+    abort();
+  }
+
+  struct epoll_event wakeup = {.events = EPOLLIN, .data.ptr = NULL};
+  if (epoll_ctl(socket_events, EPOLL_CTL_ADD, task_wakeup, &wakeup) < 0) {
+    perror("epoll_ctl wakeup error");
     abort();
   }
 
@@ -213,9 +227,9 @@ struct task* sched_acquire_next();
  */
 void sched_release(struct task* task);
 
-static void sched_poll_sockets(void) {
+static void sched_poll_events(int timeout) {
   struct epoll_event events[16];
-  int count = epoll_wait(socket_events, events, 16, 0);
+  int count = epoll_wait(socket_events, events, 16, timeout);
   if (count < 0 && errno != EINTR) {
     perror("epoll_wait error");
     abort();
@@ -223,6 +237,17 @@ static void sched_poll_sockets(void) {
 
   for (int i = 0; i < count; ++i) {
     struct task* task = events[i].data.ptr;
+    if (task == NULL) {
+      // Only an idle worker consumes a wakeup for newly submitted work.
+      eventfd_t wakeups;
+      if (timeout != 0 && eventfd_read(task_wakeup, &wakeups) < 0 &&
+          errno != EAGAIN && errno != EINTR) {
+        perror("eventfd read error");
+        abort();
+      }
+      continue;
+    }
+
     // Задача отпускает этот замок после возврата в планировщик.
     spinlock_lock(&task->lock);
     assert(task->state == UTHREAD_BLOCKED);
@@ -237,17 +262,17 @@ static void sched_poll_sockets(void) {
 }
 
 /**
- * Цикл планировщика. Если готовых задач нет, делает паузу перед следующим поиском.
+ * Цикл планировщика. Если задач нет, ждёт готовности сокета или новой задачи.
  */
 int sched_loop(void* argument) {
   struct worker* worker = argument;
   kthread_ids[worker->index] = kthread_id();
 
   for (;;) {
-    sched_poll_sockets();
+    sched_poll_events(0);
     struct task* task = sched_acquire_next();
     if (task == NULL) {
-      thrd_sleep(&retry_pause, NULL);
+      sched_poll_events(-1);
       continue;
     }
 
@@ -383,6 +408,12 @@ task_t sched_try_submit(void (*entry)(), void* argument) {
 
     spinlock_unlock(&task->lock);
     if (is_submitted) {
+      while (eventfd_write(task_wakeup, 1) < 0) {
+        if (errno != EINTR) {
+          perror("eventfd write error");
+          abort();
+        }
+      }
       return (task_t){.task = task};
     }
   }
@@ -448,6 +479,7 @@ void sched_print_statistics() {
 
 void sched_destroy() {
   close(socket_events);
+  close(task_wakeup);
   for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
     struct task* task = &tasks[i];
     spinlock_lock(&task->lock);
