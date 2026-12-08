@@ -88,6 +88,14 @@ void tasks_destroy();
 void task_yield(struct task* caller);
 
 /**
+ * Приостановить текущую задачу до готовности сокета к чтению.
+ * Возвращает 0 после уведомления или -1 с errno при ошибке регистрации.
+ * Сокет должен оставаться открытым до возврата из функции.
+ */
+int task_wait_readable(struct task* caller, int socket_fd);
+int task_wait_writable(struct task* caller, int socket_fd);
+
+/**
  * Завершить работу файбера.
  */
 void task_exit(struct task* caller);

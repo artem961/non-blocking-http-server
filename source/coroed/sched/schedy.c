@@ -1,14 +1,17 @@
 #include "schedy.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <threads.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "coroed/api/task.h"
 #include "coroed/core/relax.h"
@@ -64,12 +67,17 @@ struct task {
     /** Прямо сейчас выполняется. */
     UTHREAD_RUNNING,
 
+    /** Ждёт готовности сокета. */
+    UTHREAD_BLOCKED,
+
     /** Завершена и скоро станет зомби. */
     UTHREAD_FINISHED,
 
     /** Отработала и может быть переиспользования. */
     UTHREAD_ZOMBIE,
   } state;  // Текущее состояние задачи
+
+  int waiting_socket;
 
   /**
    * Защищает поля структуры от неупорядоченного доступа.
@@ -120,6 +128,7 @@ static struct task tasks[SCHED_THREADS_LIMIT];  // Список всех зад�
 static kthread_id_t kthread_ids[SCHED_WORKERS_COUNT];
 static struct worker workers[SCHED_WORKERS_COUNT];
 static const struct timespec retry_pause = {.tv_nsec = 50 * 1000 * 1000};
+static int socket_events;
 
 /**
  * Установить задачу в пустое состояние.
@@ -128,6 +137,7 @@ void sched_task_init(struct task* task) {
   task->thread = NULL;
   task->worker = NULL;
   task->state = UTHREAD_ZOMBIE;
+  task->waiting_socket = -1;
   spinlock_init(&task->lock);
 }
 
@@ -143,6 +153,12 @@ void sched_worker_init(struct worker* worker, size_t index) {
 }
 
 void sched_init() {
+  socket_events = epoll_create1(EPOLL_CLOEXEC);
+  if (socket_events < 0) {
+    perror("epoll_create1 error");
+    abort();
+  }
+
   spinlock_init(&tasks_lock);
   for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
     sched_task_init(&tasks[i]);
@@ -197,6 +213,29 @@ struct task* sched_acquire_next();
  */
 void sched_release(struct task* task);
 
+static void sched_poll_sockets(void) {
+  struct epoll_event events[16];
+  int count = epoll_wait(socket_events, events, 16, 0);
+  if (count < 0 && errno != EINTR) {
+    perror("epoll_wait error");
+    abort();
+  }
+
+  for (int i = 0; i < count; ++i) {
+    struct task* task = events[i].data.ptr;
+    // Задача отпускает этот замок после возврата в планировщик.
+    spinlock_lock(&task->lock);
+    assert(task->state == UTHREAD_BLOCKED);
+    if (epoll_ctl(socket_events, EPOLL_CTL_DEL, task->waiting_socket, NULL) < 0) {
+      perror("epoll_ctl delete error");
+      abort();
+    }
+    task->waiting_socket = -1;
+    task->state = UTHREAD_RUNNABLE;
+    spinlock_unlock(&task->lock);
+  }
+}
+
 /**
  * Цикл планировщика. Если готовых задач нет, делает паузу перед следующим поиском.
  */
@@ -205,6 +244,7 @@ int sched_loop(void* argument) {
   kthread_ids[worker->index] = kthread_id();
 
   for (;;) {
+    sched_poll_sockets();
     struct task* task = sched_acquire_next();
     if (task == NULL) {
       thrd_sleep(&retry_pause, NULL);
@@ -220,10 +260,6 @@ int sched_loop(void* argument) {
 
     sched_release(task);
 
-    // Hint: где-то здесь можно было бы опросить
-    //       механизмы для неблокирующего ввода-вывода
-    //       и перевести удовлетворенные BLOCKED
-    //       потоки в RUNNABLE состояние.
   }
 
   return 0;
@@ -269,8 +305,9 @@ void sched_release(struct task* task) {
     task->state = UTHREAD_ZOMBIE;
   } else if (task->state == UTHREAD_RUNNING) {
     task->state = UTHREAD_RUNNABLE;
-  } else /* if (task->state == UTHREAD_BLOCKED) */ {
-    assert(false && "Not implemented");
+  } else {
+    // Задача остаётся в UTHREAD_BLOCKED до готовности сокета.
+    assert(task->state == UTHREAD_BLOCKED);
   }
   spinlock_unlock(&task->lock);
 }
@@ -284,6 +321,29 @@ void sched_finish(struct task* task) {
 
 void task_yield(struct task* caller) {
   sched_switch_to_scheduler(caller);
+}
+
+static int task_wait_socket(struct task* caller, int socket_fd, uint32_t events) {
+  struct epoll_event event = {
+      .events = events | EPOLLONESHOT,
+      .data.ptr = caller,
+  };
+  if (epoll_ctl(socket_events, EPOLL_CTL_ADD, socket_fd, &event) < 0) {
+    return -1;
+  }
+
+  caller->waiting_socket = socket_fd;
+  caller->state = UTHREAD_BLOCKED;
+  sched_switch_to_scheduler(caller);
+  return 0;
+}
+
+int task_wait_readable(struct task* caller, int socket_fd) {
+  return task_wait_socket(caller, socket_fd, EPOLLIN);
+}
+
+int task_wait_writable(struct task* caller, int socket_fd) {
+  return task_wait_socket(caller, socket_fd, EPOLLOUT);
 }
 
 void task_exit(struct task* caller) {
@@ -387,6 +447,7 @@ void sched_print_statistics() {
 }
 
 void sched_destroy() {
+  close(socket_events);
   for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
     struct task* task = &tasks[i];
     spinlock_lock(&task->lock);

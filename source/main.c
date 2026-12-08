@@ -2,15 +2,25 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "blocking_handler.h"
 #include "coroed/api/task.h"
+#include "non_blocking_handler.h"
 
 static int open_listener(void);
 
-int main(void) {
+int main(int argc, char** argv) {
+  task_body handler = blocking_client_task;
+  if (argc == 2 && strcmp(argv[1], "--non-blocking") == 0) {
+    handler = non_blocking_client_task;
+  } else if (argc != 1) {
+    fprintf(stderr, "Usage: %s [--non-blocking]\n", argv[0]);
+    return 1;
+  }
+
   int listener = open_listener();
   if (listener < 0) {
     return 1;
@@ -29,7 +39,7 @@ int main(void) {
       break;
     }
 
-    tasks_submit_wait(blocking_client_task, (void*)(intptr_t)client);
+    tasks_submit_wait(handler, (void*)(intptr_t)client);
   }
 
   close(listener);
